@@ -267,3 +267,9 @@ This section supplements the maintainer-authored README above. The original text
 - Cleaning duplicate records collected from multiple sources
 - Quarantining malformed or empty documents
 - Preserving source provenance when conflicting claims appear
+
+---
+
+## Repository navigation
+
+[Alphabetical file index](FILE_INDEX.md)
