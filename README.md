@@ -1,275 +1,275 @@
 # Chaos-Control
 
-> Collect and curate data streams with traceable provenance. Current MVP: normalize text, detect exact duplicates, quarantine invalid records, and export JSONL.
+[![Tests](https://github.com/Gitcoder12/Chaos-Control/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/Gitcoder12/Chaos-Control/actions/workflows/tests.yml)
+[![Python](https://img.shields.io/badge/python-3.10%2B-blue)](https://www.python.org/)
+[![License: Apache 2.0](https://img.shields.io/badge/License-Apache--2.0-green.svg)](LICENSE)
 
-Chaos-Control is a data curation pipeline for LLM training, RAG systems, knowledge bases, research datasets, and any AI workflow that needs clean data.
+**A streaming-first data collection and curation pipeline for AI datasets.**
 
-Current release candidate (0.2.1) provides multi-source collection plus a deterministic curation slice. It does not yet implement the full lifecycle described in the roadmap below.
+Chaos-Control collects text records from local files, directories, and HTTP(S) sources, then normalizes, deduplicates, validates, and exports them as provenance-preserving JSONL. It is designed to make dataset preparation more reproducible and auditable before data reaches an LLM training, fine-tuning, or RAG workflow.
 
-**From chaos to control.**
-
----
-
-## Why This Exists
-
-AI and retrieval systems depend on trustworthy data preparation. Chaos-Control is being built as a composable, streaming-first open-source toolkit. The current release is deliberately narrower than the long-term vision: no 100TB scale claim, semantic deduplication, entity resolution, or automated freshness tracking is made.
+> **Current status: v0.2.1 development MVP.** The implemented scope is intentionally smaller than the long-term vision. Chaos-Control is a data preparation tool; it does not train, fine-tune, or serve language models.
 
 ---
 
-## Intended lifecycle
+## What it does today
 
-The following is the target architecture, not a claim that every stage is implemented in v0.2.0.
+- **Multi-source ingestion** — JSONL/NDJSON, CSV, TXT, text files, directories, and optional HTTP(S) streams.
+- **Streaming collection** — asynchronous source processing with bounded producer queues and configurable concurrency.
+- **Text normalization** — removes non-visible HTML content and normalizes whitespace and Unicode.
+- **Exact deduplication** — detects records with identical normalized text using a persistent, disk-backed SQLite index for the run.
+- **Validation and quarantine** — flags empty, malformed, or structurally invalid records rather than silently treating them as good data.
+- **Provenance preservation** — retains source identifiers, URLs, metadata, and raw source payloads in the output.
+- **Failure integrity** — source failures abort the run; the CLI publishes output atomically only after all sources complete successfully.
+- **Installable CLI** — use `chaos-control process` in scripts and local workflows.
 
-| Stage | Input | Target output | Current status |
-|-------|-------|--------|
-| Ingest | Local JSONL/NDJSON, CSV, TXT, folders; HTTP(S) JSONL | Raw records | Implemented for the listed source types |
-| Clean | Raw records | Normalized records | Basic HTML/text, Unicode and whitespace normalization implemented |
-| Deduplicate | Normalized | Canonical + duplicates | Exact normalized-text deduplication implemented; semantic/MinHash planned |
-| Classify | Clean | Topic + category | Planned; not implemented |
-| Extract Entities | Text | People, orgs, products | Planned; not implemented |
-| Detect Gaps | Entity records | Missing-info report | Basic required-field quarantine only; entity-aware gap analysis planned |
-| Handle Volatile | Time-sensitive fields | TTL + staleness | Planned; not implemented |
-| Validate | Records | Quality + security flags | Basic emptiness/required-field/malformed-input flags implemented |
-| Quarantine | Suspicious | Isolated for review | Output status and reason flags implemented; persistent review queue planned |
-| Output | All stages | JSONL + reports | JSONL output implemented; aggregate quality reports planned |
+## What it does not do yet
 
----
+These are roadmap items, not current capabilities:
 
-## The Core Pipeline
+- Semantic or near-duplicate detection (MinHash/embeddings)
+- Topic classification or LLM-assisted labeling
+- Entity extraction, entity resolution, or knowledge-graph construction
+- Entity-aware missing-information and conflict analysis
+- Freshness/TTL tracking and automated re-crawling
+- Persistent quarantine review UI
+- Distributed processing, cloud storage, or verified web-scale ingestion
+- Tokenization, training-example construction, model training, or model evaluation
 
-Input -> Ingest -> Clean -> Deduplicate -> Classify -> Extract Entities -> Detect Gaps -> Handle Volatile -> Validate -> Keep/Quarantine -> Output
-
----
-
-## Example
-
-Input (messy, multi-source):
-
-{"source":"reddit","text":"<p>Sam Altman is CEO of OpenAI!! https://t.co/abc</p>"}
-{"source":"wikipedia","text":"Sam Altman (born April 22, 1985) is an American entrepreneur."}
-{"source":"twitter","text":"Sam Altman is CEO of OpenAI!! https://t.co/abc"}
-{"source":"blog","text":"        "}
-{"source":"scrape","text":"SAM ALTMAN — CEO — OPENAI — NET WORTH $2B (2023)"}
-
-Output (clean, organized, gap-aware):
-
-{"id":"doc_001","text":"Sam Altman is CEO of OpenAI.","topic":"ai-leadership","entities":["Sam Altman","OpenAI"],"source":"reddit","quality_score":0.72}
-{"id":"doc_002","text":"Sam Altman (born April 22, 1985) is an American entrepreneur.","topic":"ai-leadership","entities":["Sam Altman"],"source":"wikipedia","quality_score":0.95}
-{"id":"doc_003","duplicate_of":"doc_001","reason":"near_duplicate","dropped":true}
-{"id":"doc_004","dropped":true,"reason":"empty_after_cleaning"}
-{"id":"doc_005","text":"Sam Altman is CEO of OpenAI.","volatile_fields":{"net_worth":{"value":"$2B","last_updated":"2023-01-01","ttl_days":30,"stale":true}}}
-
-Gaps report:
-
-Entity: Sam Altman
-  OK  birth_date  (wikipedia)
-  OK  role        (wikipedia)
-  MISSING education
-  MISSING current_projects
-  STALE   net_worth (>30 days old)
-
-More examples: see docs/examples.md (60+ real-world cases).
+No throughput, corpus-size, or production-readiness claim is made without reproducible benchmarks and additional reliability testing.
 
 ---
 
-## Core Concepts
+## Pipeline
 
-Streaming — process data as it flows, never load the whole corpus.
+```text
+Local files / directories / HTTP(S)
+                |
+                v
+        Source collection
+       (async + backpressure)
+                |
+                v
+       Record normalization
+    (HTML, whitespace, Unicode)
+                |
+                v
+        Exact deduplication
+         (normalized text)
+                |
+                v
+       Validation and flags
+                |
+          +-----+------+
+          |            |
+          v            v
+       Accepted    Quarantined
+          |            |
+          +-----+------+
+                |
+                v
+      Provenance-preserving JSONL
+                |
+                v
+  Fine-tuning / RAG / dataset workflows
+       (external downstream tools)
+```
 
-Deduplication — exact + near-duplicate detection via MinHash/LSH.
+Duplicates are identified and retained with a duplicate status and reference to the canonical record. Quarantined records are also represented in the output with reason flags. This keeps the curation result inspectable instead of silently discarding information.
 
-Entity extraction — extract people, orgs, products, locations.
+## Quick start
 
-Topic classification — assign topic tags. v0.1 rules, v0.2 LLM.
+### Requirements
 
-Gap detection — for each entity, which expected fields are missing.
+- Python 3.10 or newer
+- Git
+- Optional: install the `http` extra to collect HTTP(S) sources
 
-Volatile tracking — mark fields with TTLs (net worth, followers, prices).
+### Install
 
-Provenance — keep source, URL, retrieval time per record.
+**Windows PowerShell**
 
-Quarantine — isolate suspicious records for review, never auto-delete.
-
----
-
-## Data Quality Actions
-
-| Condition | Action |
-|-----------|--------|
-| Valid | Keep |
-| Exact duplicate | Drop |
-| Near duplicate | Merge/quarantine |
-| Empty | Drop |
-| Spam | Drop/quarantine |
-| Low quality | Drop/quarantine |
-| Missing fields | Keep + report gap |
-| Stale field | Keep + mark stale |
-| Conflict | Preserve + flag |
-| Malformed | Quarantine |
-| Suspicious content | Quarantine |
-| Prompt injection | Flag + quarantine |
-| Language mismatch | Filter/quarantine |
-
----
-
-## CLI
-
-chaos-control process input.jsonl --output curated.jsonl
-chaos-control process ./incoming --output curated.jsonl --max-concurrent 8
-
----
-
-## Output Schema
-
-{
-  "id": "doc_001",
-  "text": "Cleaned text",
-  "source": "example",
-  "topic": "ai-research",
-  "entities": ["Example Entity"],
-  "quality_score": 0.91,
-  "duplicate_of": null,
-  "volatile_fields": {},
-  "gaps": [],
-  "flags": []
-}
-
----
-
-## Tech Stack
-
-| Layer | Choice |
-|-------|--------|
-| Language | Python 3.11+ |
-| CLI | Typer |
-| Streaming | datasets, ijson |
-| Dedup | datasketch (MinHash) |
-| Unicode | ftfy |
-| Language detection | langdetect |
-| Entities | spaCy |
-| Config | pydantic-settings |
-| Testing | pytest |
-
----
-
-## Installation
-
+```powershell
 git clone https://github.com/Gitcoder12/Chaos-Control.git
 cd Chaos-Control
 python -m venv .venv
-.venv\Scripts\Activate.ps1
+.\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
 pip install -e ".[dev]"
+```
 
----
+**Linux / macOS**
+
+```bash
+git clone https://github.com/Gitcoder12/Chaos-Control.git
+cd Chaos-Control
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
+pip install -e ".[dev]"
+```
+
+For HTTP(S) ingestion, install the optional dependency:
+
+```bash
+pip install -e ".[http]"
+```
+
+## Run it
+
+Create an input file named `data.jsonl`:
+
+```jsonl
+{"source":"docs-a","text":"  A useful document about machine learning.  ","url":"https://example.com/a"}
+{"source":"docs-b","text":"A useful document about machine learning."}
+{"source":"docs-c","text":"<p>Another document about data engineering.</p>"}
+{"source":"docs-d","text":"   "}
+```
+
+Process one or more sources:
+
+```bash
+chaos-control process data.jsonl --output curated.jsonl
+```
+
+You can also process directories and multiple sources:
+
+```bash
+chaos-control process ./incoming ./more-data.jsonl --output curated.jsonl --max-concurrent 8
+```
+
+HTTP(S) JSONL example (requires the `http` extra):
+
+```bash
+chaos-control process https://example.com/dataset.jsonl --output remote-curated.jsonl
+```
+
+The command prints the number of processed, accepted, duplicate, and quarantined records. If any source fails, the run exits with an error and does not replace the previous output file with a partial dataset.
+
+## Output
+
+Each output line is a JSON record. The current envelope includes:
+
+| Field | Meaning |
+|---|---|
+| `id` | Record identifier generated during curation |
+| `text` | Normalized text |
+| `source` | Source identifier |
+| `url` | Source URL, when available |
+| `metadata` | Additional source metadata |
+| `raw` | Original source payload when available |
+| `status` | `accepted`, `duplicate`, or `quarantined` |
+| `duplicate_of` | Canonical record identifier for exact duplicates; otherwise null |
+| `flags` | Machine-readable quality and validation flags |
+| `missing_fields` | Required fields missing from the record, when applicable |
+
+Example shape:
+
+```json
+{
+  "id": "record-id",
+  "text": "Normalized document text.",
+  "source": "docs-a",
+  "url": "https://example.com/a",
+  "metadata": {},
+  "raw": {"text": "  Normalized document text.  "},
+  "status": "accepted",
+  "duplicate_of": null,
+  "flags": []
+}
+```
+
+The exact identifier and metadata values are generated from the input; the example is illustrative.
+
+## Using the data for LLM development
+
+Chaos-Control can become an upstream component in an LLM development stack:
+
+1. Collect and curate raw source material.
+2. Audit accepted, duplicate, and quarantined records.
+3. Add dataset-specific filtering, licensing, privacy, and safety review.
+4. Convert approved records into the format required by the chosen training method.
+5. Tokenize and train or fine-tune a model with a separate training framework.
+6. Evaluate the model on held-out data and retain dataset/model provenance.
+
+For example, a supervised fine-tuning workflow may eventually consume curated instruction/response pairs. The current MVP does **not** generate those pairs, tokenize text, select model architectures, or run training. Those should be explicit downstream stages rather than hidden assumptions inside the current curation pipeline.
+
+## Development and tests
+
+Install development dependencies and run:
+
+```bash
+python -m pip install -e ".[dev]"
+ruff check Collector.py pipeline.py chaos_control.py tests
+python -m compileall -q Collector.py pipeline.py chaos_control.py tests
+pytest -q --timeout=30
+chaos-control --help
+```
+
+GitHub Actions runs linting, compilation, the full test suite, and an installed-CLI smoke test on Python 3.10, 3.11, 3.12, and 3.13.
+
+## Repository layout
+
+```text
+Chaos-Control/
+├── .github/workflows/tests.yml   # CI matrix and quality checks
+├── Collector.py                  # File, directory, and HTTP source collection
+├── pipeline.py                   # Deterministic normalization and curation
+├── chaos_control.py              # CLI and atomic JSONL publication
+├── tests/
+│   ├── test_cli.py
+│   ├── test_collector.py
+│   └── test_pipeline.py
+├── pyproject.toml                # Package metadata and dependencies
+├── FILE_INDEX.md                 # Tracked-file index
+└── README.md
+```
 
 ## Roadmap
 
-v0.1 — Core Pipeline
-Streaming ingestion, HTML extraction, dedup (MinHash), normalization, rule-based classification, gap detection, CLI, tests, docs.
+| Milestone | Direction |
+|---|---|
+| **0.2.x — Reliability** | Expand adversarial input tests, failure handling, observability, and reproducible performance benchmarks |
+| **0.3 — Dataset intelligence** | Configurable quality rules, language/topic labeling, semantic deduplication, entity extraction, and reviewable reports |
+| **0.4 — Dataset lifecycle** | Versioned datasets, provenance manifests, freshness metadata, resumable collection, and storage adapters |
+| **0.5 — LLM data integration** | Export adapters for common pretraining, supervised fine-tuning, preference, and RAG dataset formats |
+| **1.0 — Stable toolkit** | Documented APIs, compatibility guarantees, security review, benchmarked limits, and release automation |
 
-v0.2 — Intelligence
-LLM classification (via Resonance), entity extraction (spaCy), entity resolution, knowledge graph.
+Roadmap milestones are goals, not promises that these features are already implemented.
 
-v0.3 — Lifecycle
-Volatile field tracking, record versioning, watch mode, provenance.
+## Design principles
 
-v0.4 — Scale
-Parallel processing, cloud storage (S3/GCS), CommonCrawl workflows, benchmarks.
+1. **Streaming first** — process records incrementally and apply backpressure.
+2. **Honest scope** — distinguish implemented behavior from planned capabilities.
+3. **Traceable provenance** — preserve where data came from and what happened to it.
+4. **No silent data loss** — surface failures and quarantine questionable records.
+5. **Reproducibility** — make curation behavior testable and deterministic.
+6. **Composable stages** — keep collection, curation, and downstream model workflows separable.
+7. **Measurable performance** — publish capacity claims only with repeatable benchmarks.
 
-v1.0 — Production
-Docker + CI, HuggingFace integration, published paper, stable API.
+## Related projects
 
----
+Chaos-Control is intended to sit upstream of other AI infrastructure:
 
-## Design Principles
+```text
+Chaos-Control  ->  curated datasets
+                         |
+                         v
+                 Tokenization / training
+                         |
+                         v
+                    LLM runtime
+                         |
+                         v
+              Evaluation and monitoring
+```
 
-1. Streaming first.
-2. Honest scope.
-3. Composable stages.
-4. Preserve provenance.
-5. Preserve conflicts.
-6. Separate data from instructions.
-7. Quarantine before destruction.
-8. Measurable.
-9. Reproducible.
-10. Domain-agnostic.
-
----
-
-## Status
-
-v0.2.1 MVP (development): local/HTTP collection, deterministic text normalization, exact deduplication, required-field checks, quarantine flags, provenance-preserving JSONL output, installable CLI, explicit source-failure propagation, strict JSON constants, atomic output publication, and automated tests across supported Python versions. This is not yet a production-grade full data-curation platform.
-
-Collection behavior: missing files, invalid directories, unavailable HTTP dependencies, and exhausted HTTP retries fail the run rather than silently producing a partial dataset. The CLI writes to a temporary file and only publishes it after every source completes; prior output remains untouched after a failure.
-
-Not yet implemented: semantic/MinHash deduplication, topic classification, entity extraction/resolution, entity-level gap reports, TTL/freshness monitoring, persistent quarantine review, parallel distributed processing, cloud storage, Hugging Face integration, and 100TB-scale benchmarking. The next milestone is measured correctness and performance for the current pipeline before adding more stages.
-
----
-
-## Related Projects
-
-| Repo | Role |
-|------|------|
-| Chaos-Control | Data curation (this repo) |
-| Burst | Fast C++ tokenizer |
-| Resonance | LLM query router |
-| Overdrive | Process analyzer |
-| ARK | AI Safety Research |
-
-Flow: Chaos-Control -> Burst -> Resonance -> Overdrive -> ARK
-
----
+It can integrate with other projects in this ecosystem, but it does not currently depend on or implement those downstream systems.
 
 ## License
 
-Apache License 2.0.
+Apache License 2.0. See [LICENSE](LICENSE).
 
----
+## Maintainer
 
-## Author
-
-Dharavath Satvik — @Gitcoder12
-
-
----
-
-## AI-maintained project notes (secondary — 2026-11-13)
-
-This section supplements the maintainer-authored README above. The original text has been restored verbatim from Git-history baseline `a22d862e0e36b51fe8800043fe542fc617deaf3c`; this addendum does not replace or certify original claims.
-
-- The original README labels the project pre-alpha. Later commits add an asynchronous collector and tests; verify the currently available collector and supported inputs before claiming full lifecycle or large-scale processing.
-- The source tree, runtime data and tests are the implementation source of truth. A roadmap item or draft PR is not a shipped feature by itself.
-- Preserve existing real and maintainer-provided data. Never silently substitute generated or placeholder records. Mark unverified sources and metrics as unknown/unverified.
-- Verify installation, execution, tests and public claims against the exact current commit before presenting this project to recruiters, researchers or professors.
-- See [MODEL_AUDIT_ROUTER.md](MODEL_AUDIT_ROUTER.md) for independent model review instructions and the merge gate.
-
----
-
-## Engineering Audit & Handover — 2026-11-17
-
-**Reviewed commit:** `62e67763c4ba772f7c593b10828d8e6c46114513` (`main`). Static inspection covered `Collector.py`, `pipeline.py`, and current collector/pipeline tests; tests were not executed.
-
-### Confirmed findings
-- The current pipeline explicitly implements text normalization, exact deduplication, required-field checks, quarantine flags, and provenance-preserving output. Its module documentation explicitly excludes semantic deduplication, entity extraction, topic inference, freshness prediction, and distributed scale.
-- Existing tests cover representative file collection, normalization, provenance, exact duplicates, quarantine, and disabling deduplication. They do not establish arbitrary-scale performance or production reliability.
-- The collector's broad “Any size. Any location.” wording should be treated as an aspiration, not a verified capacity guarantee.
-
-### Next actions
-1. Keep implemented and planned pipeline stages clearly separated in product claims.
-2. Add adversarial tests for malformed/huge records, HTTP timeouts/retries, cancellation, temporary SQLite cleanup, and disk exhaustion.
-3. Benchmark throughput and memory on documented hardware/dataset sizes before publishing scale claims.
-
-**Verification status:** static source/test inspection only; no test suite or load benchmark was run in this audit.
-
----
-
-## Examples Used
-- Cleaning duplicate records collected from multiple sources
-- Quarantining malformed or empty documents
-- Preserving source provenance when conflicting claims appear
-
----
-
-## Repository navigation
-
-[Alphabetical file index](FILE_INDEX.md)
+Dharavath Satvik — [@Gitcoder12](https://github.com/Gitcoder12)
