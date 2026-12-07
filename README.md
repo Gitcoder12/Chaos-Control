@@ -1,5 +1,29 @@
 # Chaos-Control
 
+<!-- BOOK-NAV-START -->
+## Contents
+
+| Chapter | Type |
+|---|---|
+| 01 · [What it does today](#what-it-does-today) | Chapter |
+| 02 · [What it does not do yet](#what-it-does-not-do-yet) | Chapter |
+| 03 · [Pipeline](#pipeline) | Chapter |
+| 04 · [Quick start](#quick-start) | Chapter |
+| 05 · [Requirements](#requirements) | Section |
+| 06 · [Install](#install) | Section |
+| 07 · [Run it](#run-it) | Chapter |
+| 08 · [Output](#output) | Chapter |
+| 09 · [Using the data for LLM development](#using-the-data-for-llm-development) | Chapter |
+| 10 · [Development and tests](#development-and-tests) | Chapter |
+| 11 · [Repository layout](#repository-layout) | Chapter |
+| 12 · [Roadmap](#roadmap) | Chapter |
+| 13 · [Design principles](#design-principles) | Chapter |
+| 14 · [Related projects](#related-projects) | Chapter |
+<!-- BOOK-NAV-END -->
+
+---
+
+
 [![Tests](https://github.com/Gitcoder12/Chaos-Control/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/Gitcoder12/Chaos-Control/actions/workflows/tests.yml)
 [![Python](https://img.shields.io/badge/python-3.10%2B-blue)](https://www.python.org/)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache--2.0-green.svg)](LICENSE)
