@@ -11,6 +11,6 @@ permissions:
 
 jobs:
   langfix:
-    uses: Gitcoder12/Langfix/.github/workflows/langfix-reusable.yml@main
+    uses: Gitcoder12/Langfix/.github/workflows/langfix-reusable.yml@318b61bfce3da284005e202e696cdc21dcbd3e41
     permissions:
       contents: read
