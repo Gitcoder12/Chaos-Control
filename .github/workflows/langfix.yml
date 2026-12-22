@@ -1,0 +1,16 @@
+name: LangFix Advisory
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+permissions:
+  contents: read
+
+jobs:
+  langfix:
+    uses: Gitcoder12/Langfix/.github/workflows/langfix-reusable.yml@main
+    permissions:
+      contents: read
