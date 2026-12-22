@@ -273,3 +273,17 @@ Apache License 2.0. See [LICENSE](LICENSE).
 ## Maintainer
 
 Dharavath Satvik — [@Gitcoder12](https://github.com/Gitcoder12)
+
+## Engineering magazines & research journals
+
+**Engineering and practitioner magazines**
+- [ACM Queue](https://queue.acm.org/) — data systems, reliability and software engineering.
+- [IEEE Spectrum](https://spectrum.ieee.org/) — computing, AI and engineering systems.
+- [Communications of the ACM](https://cacm.acm.org/) — computing research and practice.
+
+**Peer-reviewed research**
+- [ACM Computing Surveys](https://dl.acm.org/journal/csur) — surveys across data management and computing.
+- [IEEE Transactions on Software Engineering](https://www.computer.org/csdl/journal/ts) — software engineering and evaluation.
+- [Journal of Big Data](https://journalofbigdata.springeropen.com/) — data systems, methods and applications.
+
+**Evidence rule:** keep dataset provenance, transformations, validation failures and export lineage explicit. Collection or deduplication does not guarantee factual correctness, representativeness or training suitability.
