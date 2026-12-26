@@ -2,9 +2,10 @@
 
 > Generated from the `main` branch. Paths are listed alphabetically; this index does not imply that source modules should be renamed.
 
-**Tracked files:** 12
+**Tracked files:** 13
 
 - [`.github/workflows/tests.yml`](./.github/workflows/tests.yml)
+- [`.gitignore`](./.gitignore)
 - [`chaos_control.py`](./chaos_control.py)
 - [`Collector.py`](./Collector.py)
 - [`LICENSE`](./LICENSE)

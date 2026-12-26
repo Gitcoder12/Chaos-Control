@@ -121,3 +121,53 @@ def test_metadata_cannot_spoof_reserved_required_source_field():
     assert output[0]["status"] == "quarantined"
     assert output[0]["source"] == ""
     assert output[0]["missing_fields"] == ["source"]
+
+
+def test_normalize_text_preserves_inline_words_and_separates_block_elements():
+    assert normalize_text("Hello <b>world</b>!") == "Hello world!"
+    assert normalize_text("<b>un</b>believable <em>fast</em>-paced") == "unbelievable fast-paced"
+    assert normalize_text("<p>First</p><p>Second</p>") == "First Second"
+    assert normalize_text("<table><tr><td>A</td><td>B</td></tr></table>") == "A B"
+
+
+def test_normalize_text_strips_bom_so_exact_deduplication_matches():
+    items = [
+        Record(text="\ufeffShared sentence", source="bom"),
+        Record(text="Shared sentence", source="plain"),
+    ]
+    output = asyncio.run(collect(items))
+
+    assert [item["status"] for item in output] == ["accepted", "duplicate"]
+    assert output[0]["text"] == "Shared sentence"
+
+
+def test_pipeline_rejects_bare_string_required_fields():
+    import pytest
+
+    with pytest.raises(ValueError, match="not a string"):
+        CurationPipeline(required_fields="text")
+
+
+def test_pipeline_does_not_duplicate_flags():
+    item = Record(text=123, source="s", metadata={"error": "invalid_text_type"})  # type: ignore[arg-type]
+    output = asyncio.run(collect([item]))
+
+    assert output[0]["status"] == "quarantined"
+    assert output[0]["flags"].count("invalid_text_type") == 1
+
+
+def test_pipeline_skips_temp_sqlite_when_deduplication_disabled(monkeypatch):
+    def fail_tempdir(*args, **kwargs):
+        raise AssertionError("TemporaryDirectory should not be created when deduplicate=False")
+
+    monkeypatch.setattr("pipeline.tempfile.TemporaryDirectory", fail_tempdir)
+
+    async def source():
+        yield Record(text="same", source="a")
+        yield Record(text="same", source="b")
+
+    async def run():
+        return [item async for item in CurationPipeline(deduplicate=False).process(source())]
+
+    output = asyncio.run(run())
+    assert [item["status"] for item in output] == ["accepted", "accepted"]

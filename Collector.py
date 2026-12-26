@@ -6,7 +6,7 @@ Any size. Any location. Never loads everything into memory.
 
 Usage:
     import asyncio
-    from chaos_control.collector import Collector, FileSource, HTTPSource
+    from Collector import Collector, FileSource, HTTPSource
 
     async def main():
         collector = Collector(max_concurrent=10)
@@ -24,13 +24,17 @@ from __future__ import annotations
 
 import asyncio
 import csv
+import fnmatch
+import itertools
 import json
 import logging
 import math
+import os
 from abc import ABC, abstractmethod
+from collections.abc import AsyncIterator, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, AsyncIterator, Iterable
+from typing import Any
 from urllib.parse import urlsplit
 
 logger = logging.getLogger(__name__)
@@ -38,6 +42,8 @@ logger = logging.getLogger(__name__)
 DEFAULT_CHUNK_SIZE = 64 * 1024  # 64 KB
 DEFAULT_MAX_CONCURRENT = 8
 DEFAULT_RETRIES = 3
+_CSV_BATCH_SIZE = 256
+_RETRYABLE_HTTP_STATUSES = frozenset({408, 429})
 
 
 # ---------------------------------------------------------------------------
@@ -56,10 +62,10 @@ class Record:
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            **self.metadata,
             "text": self.text,
             "source": self.source,
             "url": self.url,
-            **self.metadata,
         }
 
 
@@ -70,9 +76,13 @@ class Record:
 class CollectionError(RuntimeError):
     """A source failed; the current collection must not publish partial output."""
 
-    def __init__(self, source: str) -> None:
+    def __init__(self, source: str, detail: str | None = None) -> None:
         self.source = source
-        super().__init__(f"Collection failed for source: {source}")
+        self.detail = detail
+        message = f"Collection failed for source: {source}"
+        if detail:
+            message = f"{message} ({detail})"
+        super().__init__(message)
 
 
 def _reject_json_constant(value: str) -> None:
@@ -103,7 +113,7 @@ class DataSource(ABC):
     name: str = "unknown"
 
     @abstractmethod
-    async def stream(self) -> AsyncIterator[Record]:
+    def stream(self) -> AsyncIterator[Record]:
         """Yield records from this source."""
         ...
 
@@ -156,7 +166,8 @@ class FileSource(DataSource):
             yield _record_from_dict(obj, source=self.name)
 
     async def _csv(self) -> AsyncIterator[Record]:
-        with self.path.open("r", encoding="utf-8", errors="replace", newline="") as f:
+        loop = asyncio.get_running_loop()
+        with self.path.open("r", encoding="utf-8-sig", errors="replace", newline="") as f:
             reader = csv.DictReader(f)
             if not reader.fieldnames:
                 return
@@ -168,14 +179,59 @@ class FileSource(DataSource):
                 ),
                 reader.fieldnames[0],
             )
-            for row in reader:
-                yield Record(
-                    text=str(row.get(text_col, "") or ""),
-                    source=self.name,
-                    url=row.get("url") or None,
-                    metadata={k: v for k, v in row.items() if k != text_col},
-                    raw=dict(row),
-                )
+            url_col = next(
+                (
+                    column
+                    for column in reader.fieldnames
+                    if column and column != text_col and column.lower() == "url"
+                ),
+                None,
+            )
+            source_col = next(
+                (
+                    column
+                    for column in reader.fieldnames
+                    if column and column != text_col and column.lower() == "source"
+                ),
+                None,
+            )
+            excluded_cols = {col for col in (text_col, url_col, source_col) if col is not None}
+
+            def _next_batch() -> list[dict[Any, Any]]:
+                return list(itertools.islice(reader, _CSV_BATCH_SIZE))
+
+            while True:
+                batch = await loop.run_in_executor(None, _next_batch)
+                if not batch:
+                    break
+                for row in batch:
+                    extra = row.pop(None, None)
+                    raw_row: dict[str, Any] = {
+                        str(k): v for k, v in row.items() if k is not None
+                    }
+                    metadata: dict[str, Any] = {
+                        str(k): v
+                        for k, v in row.items()
+                        if k is not None and k not in excluded_cols
+                    }
+                    if extra is not None:
+                        raw_row["extra_columns"] = extra
+                        metadata["extra_columns"] = extra
+
+                    raw_url = row.get(url_col) if url_col is not None else None
+                    record_url = str(raw_url).strip() or None if raw_url else None
+                    record_source = (
+                        str(row.get(source_col, "") or "")
+                        if source_col is not None
+                        else self.name
+                    )
+                    yield Record(
+                        text=str(row.get(text_col, "") or ""),
+                        source=record_source,
+                        url=record_url,
+                        metadata=metadata,
+                        raw=raw_row,
+                    )
 
     async def _txt(self) -> AsyncIterator[Record]:
         async for line in _aiter_lines(self.path):
@@ -189,7 +245,7 @@ class FileSource(DataSource):
 # ---------------------------------------------------------------------------
 
 class DirectorySource(DataSource):
-    """Recursively collect all files in a directory."""
+    """Recursively collect all files in a directory in deterministic path order."""
 
     def __init__(
         self,
@@ -213,6 +269,29 @@ class DirectorySource(DataSource):
         self.ignore_dirs = frozenset(ignore_dirs)
         self.name = f"dir:{self.path.name}"
 
+    def _iter_candidate_files(self) -> list[Path]:
+        if self.recursive and "/" not in self.pattern and "\\" not in self.pattern:
+            candidates: list[Path] = []
+            for dirpath, dirnames, filenames in os.walk(self.path):
+                dirnames[:] = sorted(d for d in dirnames if d not in self.ignore_dirs)
+                base = Path(dirpath)
+                for filename in sorted(filenames):
+                    if fnmatch.fnmatch(filename, self.pattern):
+                        candidates.append(base / filename)
+            candidates.sort(key=lambda p: p.relative_to(self.path).as_posix())
+            return candidates
+
+        globber = self.path.rglob if self.recursive else self.path.glob
+        matched = sorted(
+            globber(self.pattern),
+            key=lambda p: p.relative_to(self.path).as_posix(),
+        )
+        return [
+            file_path
+            for file_path in matched
+            if not any(part in self.ignore_dirs for part in file_path.relative_to(self.path).parts)
+        ]
+
     async def stream(self) -> AsyncIterator[Record]:
         if not self.path.exists():
             raise FileNotFoundError(f"Input directory does not exist: {self.path}")
@@ -220,11 +299,8 @@ class DirectorySource(DataSource):
             raise NotADirectoryError(f"Input path is not a directory: {self.path}")
 
         root = self.path.resolve()
-        globber = self.path.rglob if self.recursive else self.path.glob
-        for file_path in globber(self.pattern):
+        for file_path in self._iter_candidate_files():
             relative = file_path.relative_to(self.path)
-            if any(part in self.ignore_dirs for part in relative.parts):
-                continue
             if not file_path.is_file():
                 continue
             resolved = file_path.resolve()
@@ -240,11 +316,11 @@ class DirectorySource(DataSource):
 
 
 # ---------------------------------------------------------------------------
-# HTTP source — streams remote JSONL / CSV / TXT over HTTP(S)
+# HTTP source — streams remote JSONL or plain-text lines over HTTP(S)
 # ---------------------------------------------------------------------------
 
 class HTTPSource(DataSource):
-    """Stream a remote URL without downloading the whole file first."""
+    """Stream a remote HTTP(S) JSONL or text URL without downloading it all first."""
 
     def __init__(
         self,
@@ -273,34 +349,52 @@ class HTTPSource(DataSource):
             ) from exc
 
         for attempt in range(1, self.retries + 1):
+            yielded_any = False
             try:
-                async with httpx.AsyncClient(timeout=60.0) as client:
-                    async with client.stream("GET", self.url) as response:
-                        response.raise_for_status()
-                        async for line in _aiter_http_lines(response, self.chunk_size):
-                            line = line.strip()
-                            if not line:
-                                continue
-                            try:
-                                obj = _strict_json_loads(line)
-                            except (json.JSONDecodeError, ValueError, RecursionError):
-                                if line.lstrip().startswith(("{", "[")):
-                                    yield Record(
-                                        text="",
-                                        source=self.name,
-                                        url=self.url,
-                                        metadata={"error": "malformed_json"},
-                                    )
-                                else:
-                                    yield Record(text=line, source=self.name, url=self.url)
-                                continue
-                            record = _record_from_dict(obj, source=self.name)
-                            record.url = record.url or self.url
-                            yield record
+                async with (
+                    httpx.AsyncClient(timeout=60.0, follow_redirects=True) as client,
+                    client.stream("GET", self.url) as response,
+                ):
+                    response.raise_for_status()
+                    async for line in _aiter_http_lines(response, self.chunk_size):
+                        line = line.strip()
+                        if not line:
+                            continue
+                        try:
+                            obj = _strict_json_loads(line)
+                        except (json.JSONDecodeError, ValueError, RecursionError):
+                            if line.lstrip().startswith(("{", "[")):
+                                yielded_any = True
+                                yield Record(
+                                    text="",
+                                    source=self.name,
+                                    url=self.url,
+                                    metadata={"error": "malformed_json"},
+                                )
+                            else:
+                                yielded_any = True
+                                yield Record(text=line, source=self.name, url=self.url)
+                            continue
+                        record = _record_from_dict(obj, source=self.name)
+                        if record.url is None:
+                            record.url = self.url
+                        yielded_any = True
+                        yield record
                 return
             except asyncio.CancelledError:
                 raise
             except httpx.HTTPError as exc:
+                if yielded_any:
+                    raise RuntimeError(
+                        f"HTTP stream interrupted for {self.name} after yielding records: "
+                        f"{type(exc).__name__}"
+                    ) from exc
+                if isinstance(exc, httpx.HTTPStatusError):
+                    status = exc.response.status_code
+                    if status < 500 and status not in _RETRYABLE_HTTP_STATUSES:
+                        raise RuntimeError(
+                            f"HTTP source {self.name} failed with HTTP {status}"
+                        ) from exc
                 logger.warning(
                     "HTTP fetch failed for %s (%d/%d): %s",
                     self.name,
@@ -310,10 +404,10 @@ class HTTPSource(DataSource):
                 )
                 if attempt == self.retries:
                     raise RuntimeError(
-                        f"HTTP source {self.name} failed after {self.retries} attempts"
+                        f"HTTP source {self.name} failed after {self.retries} attempts: "
+                        f"{type(exc).__name__}"
                     ) from exc
                 await asyncio.sleep(min(2 ** attempt, 8))
-
 
 
 # ---------------------------------------------------------------------------
@@ -344,13 +438,16 @@ class Collector:
         self.max_concurrent = max_concurrent
         self.queue_size = queue_size
 
-    def add(self, source: DataSource) -> "Collector":
+    def add(self, source: DataSource) -> Collector:
         """Register a source. Chainable."""
+        if not callable(getattr(source, "stream", None)):
+            raise TypeError("source must provide a stream() method")
         self.sources.append(source)
         return self
 
-    def add_many(self, sources: Iterable[DataSource]) -> "Collector":
-        self.sources.extend(sources)
+    def add_many(self, sources: Iterable[DataSource]) -> Collector:
+        for source in sources:
+            self.add(source)
         return self
 
     async def stream(self) -> AsyncIterator[Record]:
@@ -370,19 +467,25 @@ class Collector:
         semaphore = asyncio.Semaphore(self.max_concurrent)
 
         async def produce(source: DataSource) -> None:
+            source_name = getattr(source, "name", type(source).__name__)
+            cancelled = False
             try:
                 async with semaphore:
                     async for record in source.stream():
                         await queue.put(record)
             except asyncio.CancelledError:
+                cancelled = True
                 raise
             except Exception as exc:
-                logger.exception("Source %s failed: %s", source.name, exc)
-                await queue.put(CollectionError(source.name))
-
-            # The sentinel is emitted after normal completion or after the
-            # error event. Cancellation deliberately skips this line.
-            await queue.put(None)
+                logger.debug("Source %s failed: %s", source_name, exc, exc_info=True)
+                error = CollectionError(source_name, detail=str(exc))
+                error.__cause__ = exc
+                await queue.put(error)
+            finally:
+                # The sentinel is emitted after normal completion or after the
+                # error event. Cancellation deliberately skips this line.
+                if not cancelled:
+                    await queue.put(None)
 
         # Start all producers
         tasks = [asyncio.create_task(produce(s)) for s in self.sources]
@@ -395,7 +498,7 @@ class Collector:
                     finished += 1
                     continue
                 if isinstance(item, CollectionError):
-                    raise item
+                    raise item from item.__cause__
                 yield item
         finally:
             for t in tasks:
@@ -412,15 +515,17 @@ async def _aiter_lines(path: Path, chunk_size: int = DEFAULT_CHUNK_SIZE) -> Asyn
     """Async line iterator over a local file — streams in chunks."""
     loop = asyncio.get_running_loop()
     buffer = ""
-    with path.open("r", encoding="utf-8", errors="replace") as f:
+    with path.open("r", encoding="utf-8-sig", errors="replace") as f:
         while True:
             chunk = await loop.run_in_executor(None, f.read, chunk_size)
             if not chunk:
                 break
             buffer += chunk
-            while "\n" in buffer:
-                line, buffer = buffer.split("\n", 1)
-                yield line
+            if "\n" in buffer:
+                lines = buffer.split("\n")
+                buffer = lines.pop()
+                for line in lines:
+                    yield line
     if buffer:
         yield buffer
 
@@ -428,19 +533,36 @@ async def _aiter_lines(path: Path, chunk_size: int = DEFAULT_CHUNK_SIZE) -> Asyn
 async def _aiter_http_lines(response: Any, chunk_size: int) -> AsyncIterator[str]:
     """Async line iterator over an httpx streaming response."""
     buffer = b""
+    first_line = True
     async for chunk in response.aiter_bytes(chunk_size=chunk_size):
         buffer += chunk
-        while b"\n" in buffer:
-            line, buffer = buffer.split(b"\n", 1)
-            yield line.decode("utf-8", errors="replace")
+        if b"\n" in buffer:
+            lines = buffer.split(b"\n")
+            buffer = lines.pop()
+            for raw_line in lines:
+                text = raw_line.decode("utf-8", errors="replace")
+                if first_line:
+                    text = text.lstrip("\ufeff")
+                    first_line = False
+                yield text
     if buffer:
-        yield buffer.decode("utf-8", errors="replace")
+        text = buffer.decode("utf-8", errors="replace")
+        if first_line:
+            text = text.lstrip("\ufeff")
+        yield text
 
 
 def _record_from_dict(obj: Any, source: str) -> Record:
-    """Convert a raw dict (or scalar) into a Record."""
+    """Convert a parsed JSON value into a Record."""
+    if isinstance(obj, str):
+        return Record(text=obj, source=source, raw={"value": obj})
     if not isinstance(obj, dict):
-        return Record(text=str(obj), source=source, raw={"value": obj})
+        return Record(
+            text="",
+            source=source,
+            metadata={"error": "invalid_text_type"},
+            raw={"value": obj},
+        )
 
     text = next(
         (
@@ -458,10 +580,19 @@ def _record_from_dict(obj: Any, source: str) -> Record:
         metadata["error"] = "invalid_text_type"
         text = ""
 
+    if "source" not in obj:
+        record_source: Any = source
+    elif obj["source"] is None:
+        record_source = ""
+    else:
+        record_source = obj["source"]
+
+    record_url: Any = None if url is None or url == "" else url
+
     return Record(
         text=text,
-        source=str(obj.get("source", source)),
-        url=str(url) if url else None,
+        source=record_source,
+        url=record_url,
         metadata=metadata,
         raw=obj,
     )
@@ -474,16 +605,24 @@ def _record_from_dict(obj: Any, source: str) -> Record:
 def _main() -> None:
     import sys
 
+    usage = (
+        "Usage: python -m Collector <file-dir-or-url> [more...]\n"
+        "For full normalization, deduplication, and atomic JSONL output, run:\n"
+        "  chaos-control process <source>... --output curated.jsonl"
+    )
     if len(sys.argv) < 2:
-        print("Usage: python -m chaos_control.collector <file-or-url> [more...]")
+        print(usage, file=sys.stderr)
         sys.exit(1)
+    if sys.argv[1] in {"-h", "--help"}:
+        print(usage)
+        sys.exit(0)
 
     logging.basicConfig(level=logging.INFO)
 
     async def run() -> None:
         collector = Collector(max_concurrent=8)
         for arg in sys.argv[1:]:
-            if arg.startswith(("http://", "https://")):
+            if arg.lower().startswith(("http://", "https://")):
                 collector.add(HTTPSource(arg))
             elif Path(arg).is_dir():
                 collector.add(DirectorySource(arg))
@@ -497,7 +636,11 @@ def _main() -> None:
 
         print(f"\nTotal: {n} records")
 
-    asyncio.run(run())
+    try:
+        asyncio.run(run())
+    except (OSError, ValueError, TypeError, RuntimeError) as exc:
+        print(f"Collector: {exc}", file=sys.stderr)
+        sys.exit(2)
 
 
 if __name__ == "__main__":
