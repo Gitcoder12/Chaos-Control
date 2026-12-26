@@ -10,16 +10,26 @@ import sqlite3
 import sys
 import tempfile
 from collections import Counter
+from collections.abc import Iterable
 from contextlib import suppress
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
-from typing import Iterable
 
-from Collector import Collector, DirectorySource, FileSource, HTTPSource
+from Collector import Collector, DataSource, DirectorySource, FileSource, HTTPSource
 from pipeline import CurationPipeline
 
+_FALLBACK_VERSION = "0.2.1"
 
-def _source_for(value: str, exclude_paths: Iterable[Path] = ()):
-    if value.startswith(("http://", "https://")):
+
+def _package_version() -> str:
+    try:
+        return version("chaos-control")
+    except PackageNotFoundError:
+        return _FALLBACK_VERSION
+
+
+def _source_for(value: str, exclude_paths: Iterable[Path] = ()) -> DataSource:
+    if value.lower().startswith(("http://", "https://")):
         return HTTPSource(value)
     path = Path(value)
     if path.is_dir():
@@ -76,15 +86,48 @@ async def _process(sources: list[str], output: Path, max_concurrent: int) -> int
 
 
 def build_parser() -> argparse.ArgumentParser:
+    examples = (
+        "examples:\n"
+        "  chaos-control process data.jsonl --output curated.jsonl\n"
+        "  chaos-control process ./incoming ./extra.csv --output curated.jsonl --max-concurrent 4\n"
+        "  chaos-control process https://example.com/feed.jsonl --output remote.jsonl"
+    )
     parser = argparse.ArgumentParser(
         prog="chaos-control",
         description="Stream, normalize, deduplicate, and report source records.",
+        epilog=examples,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {_package_version()}",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
-    process = subparsers.add_parser("process", help="Curate one or more local or HTTP sources.")
-    process.add_argument("sources", nargs="+", help="Input file, directory, or HTTP(S) JSONL URL.")
-    process.add_argument("--output", required=True, type=Path, help="Output JSONL path.")
-    process.add_argument("--max-concurrent", type=int, default=8)
+    process = subparsers.add_parser(
+        "process",
+        help="Curate one or more local files, directories, or HTTP(S) sources.",
+        description="Collect, normalize, deduplicate, and atomically write curated JSONL.",
+        epilog=examples,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    process.add_argument(
+        "sources",
+        nargs="+",
+        help="Input JSONL/CSV/TXT file, directory, or HTTP(S) URL.",
+    )
+    process.add_argument(
+        "--output",
+        required=True,
+        type=Path,
+        help="Output JSONL file path (written atomically on success).",
+    )
+    process.add_argument(
+        "--max-concurrent",
+        type=int,
+        default=8,
+        help="Maximum concurrent source streams (default: 8).",
+    )
     return parser
 
 
@@ -94,6 +137,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "process":
         try:
             return asyncio.run(_process(args.sources, args.output, args.max_concurrent))
+        except KeyboardInterrupt:
+            print("chaos-control: interrupted", file=sys.stderr)
+            return 130
         except (OSError, ValueError, TypeError, RuntimeError, sqlite3.Error) as exc:
             print(f"chaos-control: {exc}", file=sys.stderr)
             return 2

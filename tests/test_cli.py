@@ -98,3 +98,78 @@ def test_non_string_record_text_is_quarantined(tmp_path):
     record = json.loads(output.read_text(encoding="utf-8"))
     assert record["status"] == "quarantined"
     assert "invalid_text_type" in record["flags"]
+
+
+def test_cli_version_and_process_help_are_clear(capsys):
+    import pytest
+
+    with pytest.raises(SystemExit) as version_exc:
+        main(["--version"])
+    assert version_exc.value.code == 0
+    assert "chaos-control" in capsys.readouterr().out
+
+    with pytest.raises(SystemExit) as help_exc:
+        main(["process", "--help"])
+    assert help_exc.value.code == 0
+    help_text = capsys.readouterr().out
+    assert "Maximum concurrent source streams" in help_text
+    assert "examples:" in help_text
+
+
+def test_missing_file_reports_clean_reason_without_traceback(tmp_path, capsys):
+    missing = tmp_path / "missing.jsonl"
+    output = tmp_path / "out.jsonl"
+
+    exit_code = main(["process", str(missing), "--output", str(output)])
+
+    assert exit_code == 2
+    stderr = capsys.readouterr().err
+    assert "Input file does not exist" in stderr
+    assert "Traceback" not in stderr
+
+
+def test_null_and_invalid_typed_jsonl_fields_are_quarantined(tmp_path):
+    source = tmp_path / "bad.jsonl"
+    source.write_text(
+        json.dumps({"text": "hello", "source": None}) + "\n"
+        + json.dumps({"text": "hello", "source": 123}) + "\n"
+        + json.dumps({"text": "hello", "source": "ok", "url": True}) + "\n"
+        + "null\n",
+        encoding="utf-8",
+    )
+    output = tmp_path / "curated.jsonl"
+
+    exit_code = main(["process", str(source), "--output", str(output)])
+
+    assert exit_code == 0
+    records = [json.loads(line) for line in output.read_text(encoding="utf-8").splitlines()]
+    assert len(records) == 4
+    assert all(record["status"] == "quarantined" for record in records)
+    assert records[0]["missing_fields"] == ["source"]
+    assert "invalid_source_type" in records[1]["flags"]
+    assert "invalid_url_type" in records[2]["flags"]
+    assert "invalid_text_type" in records[3]["flags"]
+
+
+def test_uppercase_http_scheme_is_detected_as_http_source():
+    from chaos_control import _source_for
+    from Collector import HTTPSource
+
+    source = _source_for("HTTPS://example.test/feed.jsonl")
+    assert isinstance(source, HTTPSource)
+
+
+def test_directory_dedup_canonical_selection_is_deterministic(tmp_path):
+    input_dir = tmp_path / "inputs"
+    input_dir.mkdir()
+    (input_dir / "02_second.txt").write_text("duplicate body\n", encoding="utf-8")
+    (input_dir / "01_first.txt").write_text("duplicate body\n", encoding="utf-8")
+    output = tmp_path / "curated.jsonl"
+
+    exit_code = main(["process", str(input_dir), "--output", str(output)])
+
+    assert exit_code == 0
+    records = [json.loads(line) for line in output.read_text(encoding="utf-8").splitlines()]
+    assert [r["source"] for r in records] == ["file:01_first.txt", "file:02_second.txt"]
+    assert [r["status"] for r in records] == ["accepted", "duplicate"]
+    assert records[1]["duplicate_of"] == records[0]["id"]
